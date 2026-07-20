@@ -36,9 +36,19 @@ from pathlib import Path
 VID = 'cafe'
 PID = '4010'
 GZ_REF = '0525 a4a0'  # copy Gadget Zero's capability profile (ctrl_out+iso+intr)
+
+# Quirk flags advertised in bcdDevice bits 4-7 (tier is bits 0-3), see usb_descriptors.h.
+# Each flag maps to the cases the silicon cannot pass at SuperSpeed (5 Gbps).
+QUIRK_SKIPS = {
+    0x20: ((13,), 'halted EP answers a single STALL at 5 Gbps (silicon limitation)'),
+}
 SYS_USB = Path('/sys/bus/usb/devices')
 DRIVER = Path('/sys/bus/usb/drivers/usbtest')
-USB_RECOVER = Path(__file__).resolve().parents[2] / '.claude/skills/usb-kernel-recover/scripts/usb_recover.sh'
+# The sudoers grant is for the literal installed path, so prefer it (a bare `sudo -n` on the
+# repo copy would not match the grant and fail); fall back to the repo copy when not installed.
+_USB_RECOVER_INSTALLED = Path('/usr/local/sbin/usb_recover.sh')
+_USB_RECOVER_REPO = Path(__file__).resolve().parents[2] / '.claude/skills/usb-kernel-recover/scripts/usb_recover.sh'
+USB_RECOVER = _USB_RECOVER_INSTALLED if _USB_RECOVER_INSTALLED.exists() else _USB_RECOVER_REPO
 PATTERN_PARAM = Path('/sys/module/usbtest/parameters/pattern')
 
 # Battery per tier, in run order: control sanity first, then simple bulk,
@@ -135,7 +145,8 @@ def find_device(serial, first=False):
                 'node': '/dev/bus/usb/%03d/%03d' % (int((dev / 'busnum').read_text()),
                                                     int((dev / 'devnum').read_text())),
                 'speed': (dev / 'speed').read_text().strip(),
-                'tier': int((dev / 'bcdDevice').read_text().strip()[-2:], 16),
+                'tier': int((dev / 'bcdDevice').read_text().strip()[-2:], 16) & 0x0f,
+                'quirks': int((dev / 'bcdDevice').read_text().strip()[-2:], 16) & 0xf0,
             })
         except (OSError, ValueError):
             continue
@@ -409,6 +420,19 @@ def main():
     check_host_compat(dev)
 
     results = []
+    # quirk-gated skips apply to the tier battery only, and only at SuperSpeed (the errata are
+    # 5 Gbps-specific); explicit --tests still runs the cases
+    if not args.tests and dev['speed'] == '5000':
+        for flag, (skip_cases, why) in QUIRK_SKIPS.items():
+            if not dev['quirks'] & flag:
+                continue
+            for num in [n for n in cases if n in skip_cases]:
+                results.append({'num': num, 'name': CASE_NAMES[num], 'status': 'SKIP',
+                                'detail': f'{why} (bcdDevice quirk 0x{flag:02x})'})
+                if not args.json:
+                    r = results[-1]
+                    print(f"test {num:2d} {r['name']:22s} {r['status']:6s} {r['detail']}")
+            cases = [n for n in cases if n not in skip_cases]
     unrecovered_hang = False
     try:
         bind_usbtest(dev)
@@ -515,14 +539,16 @@ def main():
         except SystemExit:
             pass
 
-    failed = [r for r in results if r['status'] != 'PASS']
+    skipped = sum(1 for r in results if r['status'] == 'SKIP')
+    failed = [r for r in results if r['status'] not in ('PASS', 'SKIP')]
     ran = len(results)
     if args.json:
         print(json.dumps({'serial': dev['serial'], 'speed': dev['speed'], 'tier': tier,
-                          'passed': ran - len(failed), 'failed': len(failed),
-                          'cases': results}, indent=2))
+                          'passed': ran - len(failed) - skipped, 'failed': len(failed),
+                          'skipped': skipped, 'cases': results}, indent=2))
     else:
-        print(f"{ran - len(failed)}/{ran} passed")
+        print(f"{ran - len(failed) - skipped}/{ran - skipped} passed"
+              + (f", {skipped} skipped" if skipped else ""))
         for r in failed:
             print(f"  FAILED test {r['num']}: {r.get('detail', '')}")
             if r.get('dmesg'):
