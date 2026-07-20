@@ -43,6 +43,18 @@
   #endif
 #endif
 
+// Known-erratum quirk flags advertised in bcdDevice bits 4-7, read by the host script to
+// skip cases the silicon cannot pass at SuperSpeed:
+//   0x20: a halted endpoint answers exactly one STALL TP and cannot be re-armed to repeat it
+//         (CH569; the CH32H417's RB_EP_TX_HALT was meant to fix this but a halted bulk-IN
+//         still answers the host with a malformed response — EIO transaction errors on the
+//         wire instead of clean STALLs, with or without armed chains) — skip the ep-halt case
+#if TU_CHECK_MCU(OPT_MCU_CH569, OPT_MCU_CH32H417) && defined(CFG_TUD_WCH_USBIP_USB30) && CFG_TUD_WCH_USBIP_USB30
+  #define USBTEST_QUIRKS  0x20
+#else
+  #define USBTEST_QUIRKS  0
+#endif
+
 // Interrupt/isochronous endpoint max packet sizes, must match the configuration descriptor.
 // TUD_OPT_HIGH_SPEED is a compile-time capability flag, NOT the live bus speed, so the full-speed
 // config descriptor (and the OTHER_SPEED descriptor served to a HS host) must use full-speed-legal
