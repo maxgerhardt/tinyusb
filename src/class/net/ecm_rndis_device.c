@@ -145,6 +145,15 @@ uint16_t netd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
 
     drv_len += tu_desc_len(p_desc);
     p_desc = tu_desc_next(p_desc);
+
+    // SuperSpeed: skip the endpoint companion descriptor
+#if TUD_OPT_SUPER_SPEED
+    if (tu_desc_in_bounds(p_desc, (const uint8_t*)itf_desc + max_len) &&
+        TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION == tu_desc_type(p_desc)) {
+      drv_len += tu_desc_len(p_desc);
+      p_desc = tu_desc_next(p_desc);
+    }
+#endif
   }
 
   //------------- Data Interface -------------//
@@ -174,7 +183,7 @@ uint16_t netd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
     _netd_itf.ecm_desc_epdata = p_desc;
   } else {
     // Open endpoint pair for RNDIS
-    TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, 2, TUSB_XFER_BULK, &_netd_itf.ep_out, &_netd_itf.ep_in), 0);
+    TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, (const uint8_t*)itf_desc + max_len, 2, TUSB_XFER_BULK, &_netd_itf.ep_out, &_netd_itf.ep_in), 0);
 
     // we are ready to transmit a packet
     can_xmit = true;
@@ -184,6 +193,13 @@ uint16_t netd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
   }
 
   drv_len += 2*sizeof(tusb_desc_endpoint_t);
+#if TUD_OPT_SUPER_SPEED
+  if (tu_desc_in_bounds(tu_desc_next(p_desc), (const uint8_t*)itf_desc + max_len) &&
+      TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION == tu_desc_type(tu_desc_next(p_desc))) {
+    // SuperSpeed configuration: each bulk endpoint is followed by a 6-byte companion
+    drv_len += 2u * (uint16_t) sizeof(tusb_desc_ss_ep_companion_t);
+  }
+#endif
 
   return drv_len;
 }
@@ -198,7 +214,9 @@ static void ecm_report(bool nc) {
     },
   };
 
-  const uint32_t link_bps = (tud_speed_get() == TUSB_SPEED_HIGH) ? 480000000U : 12000000U;
+  // the notification field is 32-bit bits/s: 5 Gbps exceeds UINT32_MAX, report the cap
+  const uint32_t link_bps = (tud_speed_get() == TUSB_SPEED_SUPER) ? UINT32_MAX
+                          : (tud_speed_get() == TUSB_SPEED_HIGH) ? 480000000U : 12000000U;
   const ecm_notify_t ecm_notify_csc = {
     .header = {
       .bmRequestType = 0xA1,
@@ -248,7 +266,9 @@ bool netd_control_xfer_cb (uint8_t rhport, uint8_t stage, tusb_control_request_t
               if (_netd_itf.ep_in == 0 && _netd_itf.ep_out == 0) {
                 TU_ASSERT(_netd_itf.ecm_desc_epdata);
                 TU_ASSERT(
-                  usbd_open_edpt_pair(rhport, _netd_itf.ecm_desc_epdata, 2, TUSB_XFER_BULK, &_netd_itf.ep_out, &
+                  usbd_open_edpt_pair(rhport, _netd_itf.ecm_desc_epdata,
+                                      _netd_itf.ecm_desc_epdata + 2 * (sizeof(tusb_desc_endpoint_t) + sizeof(tusb_desc_ss_ep_companion_t)),
+                                      2, TUSB_XFER_BULK, &_netd_itf.ep_out, &
                     _netd_itf.ep_in));
 
                 // TODO should be merge with RNDIS's after endpoint opened
