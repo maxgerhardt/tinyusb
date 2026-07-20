@@ -18,6 +18,7 @@ import json
 import os
 import signal
 import subprocess
+import time
 from pathlib import Path
 
 verbose = False
@@ -172,7 +173,11 @@ def _openocd_cmd_base(flasher):
 def flash_openocd(board, firmware):
     flasher = board['flasher']
     verify = ' verify' if flasher.get('verify', True) else ''
-    ret = run_cmd(f'{_openocd_cmd_base(flasher)} -c "program {firmware}{verify} reset exit"')
+    # args_program: extra openocd commands run after `program ... reset`, before exit. The CH569
+    # uses it to quiesce its SDI debug module (clear dcsr.ebreak*, deactivate the DM): an active
+    # DM sporadically corrupts core registers during USB2 high-speed operation. Absent -> no-op.
+    ret = run_cmd(f'{_openocd_cmd_base(flasher)} -c "program {firmware}{verify} reset" '
+                  f'{flasher.get("args_program", "")} -c "exit"')
     return ret
 
 
@@ -180,6 +185,45 @@ def reset_openocd(board):
     flasher = board['flasher']
     ret = run_cmd(f'{_openocd_cmd_base(flasher)} -c "init; reset run; exit"')
     return ret
+
+
+def _wch_uart_park(flasher):
+    # Reboot the running firmware by writing the park magic to the WCH-LinkE VCP; the ch32h417
+    # BSP catches {0x55,0xAA,'F','P'} on USART1 and reboots (~10 s park window). Harmless on
+    # firmware without the hook. Not a wlink operation -- a raw VCP write. Returns True iff the
+    # magic was written, so callers can report a genuine failure instead of a silent no-op.
+    uid = flasher.get('uid', '')
+    if not uid:
+        return False
+    # if01 is the WCH-LinkE VCP; if00 is the debug interface -- write only to the VCP
+    for tty in glob.glob('/dev/serial/by-id/*'):
+        if uid in tty and tty.endswith('if01'):
+            try:
+                subprocess.run(f'stty -F {tty} 115200 raw -echo', shell=True, timeout=5)
+                with open(tty, 'wb', buffering=0) as f:
+                    f.write(b'\x55\xaaFP')
+                time.sleep(1.5)  # reboot + park entry
+                return True
+            except (OSError, subprocess.SubprocessError):
+                return False
+    return False
+
+
+def flash_wch_uart_loader(board, firmware):
+    # BSP UART loader over the WCH-LinkE VCP (hw/bsp/ch32h417/family.c): flashes via USART1 when
+    # the chip's SWD/SDI pins (= USB2 D+/D-) are unusable because a host is plugged into the
+    # untaped USB3 cable and its PHY termination corrupts SDI. See test/hil/wch_uart_flash.py.
+    flasher = board['flasher']
+    script = Path(__file__).resolve().parent / 'wch_uart_flash.py'
+    return run_cmd(f'python3 "{script}" --uid {flasher["uid"]} "{firmware}"', timeout=120)
+
+
+def reset_wch_uart_loader(board):
+    # A park request reboots the firmware (~10 s park window, then a normal boot). The WCH-LinkE
+    # VCP is always present (it is the probe, not the board), so a failure here means the probe is
+    # gone/busy -- report it (returncode 1) rather than masking a board that was never reset.
+    ok = _wch_uart_park(board['flasher'])
+    return subprocess.CompletedProcess(args='park', returncode=0 if ok else 1)
 
 
 # OpenOCD's messages for "the target's debug port did not answer". The probe is fine when
@@ -262,6 +306,7 @@ def reset_lm4flash(board):
 # file — test_hil_select's TestRosterFlashersDispatch fails if a roster names one.
 FLASHER_SUFFIX = {
     'esptool': '.bin',
+    'wch_uart_loader': '.bin',  # the BSP UART loader consumes raw binary images
     'jlink': '.elf',
     'lm4flash': '.bin',
     'openocd': '.elf',
