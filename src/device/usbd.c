@@ -119,8 +119,12 @@ typedef struct {
     struct TU_ATTR_PACKED {
       uint8_t self_powered     : 1; // configuration descriptor's attribute;
       uint8_t remote_wakeup_en : 1; // enable/disable by host
+      #if TUD_OPT_SUPER_SPEED
+      uint8_t u1_enable        : 1; // USB 3.2 GET_STATUS(Device) bit 2: U1 enabled by host
+      uint8_t u2_enable        : 1; // USB 3.2 GET_STATUS(Device) bit 3: U2 enabled by host
+      #endif
     };
-    uint8_t dev_state_bm;
+    uint8_t dev_state_bm; // cleared (with the bits above) by tu_varclr() in configuration_reset() on bus reset
   };
 
   uint8_t          cfg_num; // current active configuration (0x00 is not configured)
@@ -533,6 +537,9 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
     case TUSB_SPEED_LOW:
       speed_str = "Low";
     break;
+    case TUSB_SPEED_SUPER:
+      speed_str = "Super";
+    break;
     case TUSB_SPEED_AUTO:
       speed_str = "Auto";
     break;
@@ -829,11 +836,21 @@ TU_ATTR_ALWAYS_INLINE static inline bool status_stage_xact(uint8_t rhport, uint8
   return usbd_edpt_xfer(rhport, ep_status, NULL, 0, false);
 }
 
+// EP0 transaction size: a SuperSpeed-capable build (EP0 = 512) can operate on a USB2 fallback
+// link where EP0 max packet size is 64
+TU_ATTR_ALWAYS_INLINE static inline uint16_t ep0_xact_limit(void) {
+#if CFG_TUD_ENDPOINT0_SIZE > 64
+  return (TUSB_SPEED_SUPER == (tusb_speed_t) _usbd_dev.speed) ? CFG_TUD_ENDPOINT0_BUFSIZE : 64;
+#else
+  return CFG_TUD_ENDPOINT0_BUFSIZE;
+#endif
+}
+
 // Queue a transaction in Data Stage. Each transaction has up to Endpoint0's max
 // packet size. This function can also transfer a zero-length packet.
 static bool data_stage_xact(uint8_t rhport) {
   usbd_control_xfer_t* const ctrl_xfer = &_usbd_dev.ctrl_xfer;
-  const uint16_t xact_len = tu_min16(ctrl_xfer->data_len - ctrl_xfer->total_xferred, CFG_TUD_ENDPOINT0_BUFSIZE);
+  const uint16_t xact_len = tu_min16(ctrl_xfer->data_len - ctrl_xfer->total_xferred, ep0_xact_limit());
   uint8_t ep_addr = TU_EP0_OUT;
 
   if (ctrl_xfer->request.bmRequestType_bit.direction == TUSB_DIR_IN) {
@@ -910,7 +927,7 @@ static bool usbd_control_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t 
 
   // Data Stage complete when wLength reached or short packet (incl. ZLP) seen
   if ((ctrl_xfer->request.wLength == ctrl_xfer->total_xferred) ||
-      (xferred_bytes < CFG_TUD_ENDPOINT0_BUFSIZE)) {
+      (xferred_bytes < ep0_xact_limit())) {
     bool is_ok = true;
 
     if (NULL != ctrl_xfer->complete_cb) {
@@ -1024,26 +1041,75 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
         }
         #endif
 
+        #if TUD_OPT_SUPER_SPEED
+        // U1/U2 entry is managed by the link layer/dcd; track the host's enable so
+        // GET_STATUS(Device) can report it (USB 3.2 §9.4.5 bits 2/3).
+        case TUSB_REQ_FEATURE_U1_ENABLE:
+          _usbd_dev.u1_enable = 1;
+          tud_control_status(rhport, p_request);
+          return true;
+
+        case TUSB_REQ_FEATURE_U2_ENABLE:
+          _usbd_dev.u2_enable = 1;
+          tud_control_status(rhport, p_request);
+          return true;
+        #endif
+
         // Stall unsupported feature selector
         default: return false;
       }
 
     case TUSB_REQ_CLEAR_FEATURE:
-      // Only support remote wakeup for device feature
-      TU_VERIFY(TUSB_REQ_FEATURE_REMOTE_WAKEUP == p_request->wValue);
-      TU_LOG_USBD("    Disable Remote Wakeup\r\n");
+      switch (p_request->wValue) { //-V2520
+        case TUSB_REQ_FEATURE_REMOTE_WAKEUP:
+          TU_LOG_USBD("    Disable Remote Wakeup\r\n");
+          // Host may disable remote wake up after resuming
+          _usbd_dev.remote_wakeup_en = 0;
+          tud_control_status(rhport, p_request);
+          return true;
 
-      // Host may disable remote wake up after resuming
-      _usbd_dev.remote_wakeup_en = 0;
-      tud_control_status(rhport, p_request);
-      return true;
+        #if TUD_OPT_SUPER_SPEED
+        case TUSB_REQ_FEATURE_U1_ENABLE:
+          _usbd_dev.u1_enable = 0;
+          tud_control_status(rhport, p_request);
+          return true;
+
+        case TUSB_REQ_FEATURE_U2_ENABLE:
+          _usbd_dev.u2_enable = 0;
+          tud_control_status(rhport, p_request);
+          return true;
+        #endif
+
+        // Stall unsupported feature selector
+        default: return false;
+      }
 
     case TUSB_REQ_GET_STATUS: {
       // Device status bit mask
       // - Bit 0: Self Powered TODO must invoke callback to get actual status
       // - Bit 1: Remote Wakeup enabled
+      // - Bit 2: U1 Enable, Bit 3: U2 Enable (USB 3.2 §9.4.5, SuperSpeed only)
       return process_get_status(rhport, p_request, (uint16_t) _usbd_dev.dev_state_bm);
     }
+
+    #if TUD_OPT_SUPER_SPEED
+    case TUSB_REQ_SET_SEL:
+      // U1/U2 System Exit Latency values (6-byte OUT data stage). Informational only:
+      // receive into the control buffer and discard. DCD may observe them via
+      // dcd_edpt0_status_complete().
+      // Reject a spoofed IN (would transmit stale _ctrl_epbuf bytes) or malformed wIndex/wLength.
+      TU_VERIFY(p_request->bmRequestType_bit.direction == TUSB_DIR_OUT && 0u == p_request->wIndex &&
+                6u == p_request->wLength);
+      return tud_control_xfer(rhport, p_request, _ctrl_epbuf.buf, 6);
+
+    case TUSB_REQ_SET_ISOCH_DELAY:
+      // wValue = isochronous delay in ns, no data stage: just ACK.
+      // Reject a mis-directed (IN) or malformed wIndex/wLength request.
+      TU_VERIFY(p_request->bmRequestType_bit.direction == TUSB_DIR_OUT && 0u == p_request->wIndex &&
+                0u == p_request->wLength);
+      tud_control_status(rhport, p_request);
+      return true;
+    #endif
 
     default:
       TU_BREAKPOINT();
@@ -1299,6 +1365,15 @@ static bool process_get_descriptor(uint8_t rhport, tusb_control_request_t const 
   tusb_desc_type_t const desc_type = (tusb_desc_type_t) tu_u16_high(p_request->wValue);
   uint8_t const desc_index = tu_u16_low( p_request->wValue );
 
+  #if TUD_OPT_SUPER_SPEED
+  // USB 3.2 §9.6.2: DEVICE_QUALIFIER and OTHER_SPEED_CONFIGURATION are not valid at Gen X
+  // (SuperSpeed) operation and must be stalled. They remain valid on a USB2 fallback link.
+  if (_usbd_dev.speed == TUSB_SPEED_SUPER &&
+      (desc_type == TUSB_DESC_DEVICE_QUALIFIER || desc_type == TUSB_DESC_OTHER_SPEED_CONFIG)) {
+    return false;
+  }
+  #endif
+
   switch(desc_type) { //-V2520
     case TUSB_DESC_DEVICE: {
       TU_LOG_USBD(" Device\r\n");
@@ -1498,9 +1573,12 @@ void usbd_spin_unlock(bool in_isr) {
 }
 
 // Parse consecutive endpoint descriptors (IN & OUT)
-bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, uint8_t ep_count, uint8_t xfer_type, uint8_t *ep_out,
-                         uint8_t *ep_in) {
+bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count,
+                         uint8_t xfer_type, uint8_t *ep_out, uint8_t *ep_in) {
   for (int i = 0; i < ep_count; i++) {
+    // SuperSpeed: skip endpoint companion descriptor(s) between endpoint descriptors
+    p_desc = usbd_skip_ss_ep_companion(p_desc, desc_end);
+    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end));
     const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
 
     TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer);
