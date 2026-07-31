@@ -28,7 +28,10 @@ The GitHub Actions runner keeps running during your work. Per-board flock locks 
 
 ## Hard rules
 
-- HIL runs take 2–5 min per board: use Bash timeouts >= 20 min (1200000 ms) and NEVER cancel early.
+- HIL runs take 2-5 min per board, but a stuck fleet runs to `HIL_POOL_TIMEOUT` (70 min),
+  which exceeds the Bash tool's 10 min foreground cap: run it in the background and wait
+  for the completion notification. A foreground timeout kills the run before hil_test.py
+  can write its report. NEVER cancel early.
 - One hardware action at a time. You are never run concurrently with another hil-operator.
 - On test failure: retry once with `-v -r 1` appended (one verbose attempt for diagnosis — the first run already did the flake-retries). If a board/fixture stops enumerating or tools hang in D state, consult usb-kernel-recover and capture `dmesg | tail -50` into `detail`; set `wedged` true.
 

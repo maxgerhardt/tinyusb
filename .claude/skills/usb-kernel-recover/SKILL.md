@@ -100,6 +100,45 @@ first, and never `pci-rebind` a D-state wedge.
    root port; may bounce sibling fixtures on ganged hubs
 4. `pci-rebind <pciaddr>` — last resort: bounces every fixture on that controller
 
+## The exception: a wedged hub worker
+
+`root-cycle` cannot free this one — the worker holds the hub's own device lock
+(hub.c:5896/5989). Check first:
+
+```bash
+python3 -c "import sys; sys.path.insert(0,'test/hil'); import hil_health; print(hil_health.check())"
+# quick single-sample look (a wedged worker dips to R, so never judge on one):
+ps -eo pid,stat,comm | awk '$2 ~ /D/ && /usb_hub_wq/'
+```
+
+The python form samples over ~30s, which is what the verdict needs: the worker dips
+to `R` between `msleep()` calls, so one sample decides nothing. `hil_test.py` runs
+this check before flashing but does **not** abort on a hit — it emits a `::error::`
+annotation and carries on, because the rig has no manual-recovery step to fall back to.
+Do not expect a usable report from such a run: as soon as one dispatched board sits
+behind the held lock its pool task cannot finish, the pool guard fires, and
+`write_timeout_report` replaces the table with a banner saying no per-board results were
+collected — over whatever a PREVIOUS attempt left there. A table under that banner is not
+this run's. Treat the annotation as the verdict.
+
+`usbtest.py` tries its `root-cycle` first and makes **no** hub-worker judgement at all,
+before or after — deliberately, and it does not import `hil_health`. A stuck `testusb`
+holds the device lock, so a hub worker blocking on *that* also reads `D`; judging before
+the cycle would suppress the recovery in the ordering it was written for, and judging
+after would not stop anything either, since `usbtest.py` only returns a per-board result.
+The hub-worker verdict lives in `hil_test.py`'s pre-flight `check_rig_health()`.
+
+On a hit, do this instead:
+
+1. Find the offending device — a count in the thousands is thousands of separate connect
+   events, not one loop (`hub_port_connect` retries 4× then disables, hub.c:5455/5619):
+   ```bash
+   sudo dmesg | grep -oE "usb [0-9a-z.-]+-port[0-9]+: Cannot enable" | sort | uniq -c
+   ```
+2. Replace or unplug it — no software workaround on the port helps.
+3. Power-cycle the PVE host if the rig is still wedged. A `ci` guest reboot did not clear
+   it on 2026-07-30.
+
 ## Finding targets
 
 ```bash

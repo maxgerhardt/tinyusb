@@ -60,7 +60,17 @@ fi
 Read `full`, never `args` alone: `args` is empty for BOTH `full: true` (run the whole matrix — a broad or
 unclassified change) and "nothing selected" (skip). Skip only when `full` is false AND `args` is empty.
 
-Unit suite: `python3 test/hil/test_hil_select.py` (no hardware).
+Unit suite: `python3 test/hil/test/test_hil_select.py` (no hardware).
+
+## Pre-flight rig health check
+
+`hil_test.py` probes for a wedged `usb_hub_wq` worker (and for a `/proc` too restricted to
+tell) before flashing. It never aborts: the rig is unattended and every remedy is manual,
+so stopping would discard the per-board results the run can still collect. It emits a
+GitHub `::error::` annotation and carries on. What actually bounds a stuck run is
+`HIL_POOL_TIMEOUT` plus the job's `timeout-minutes`.
+
+See the `usb-kernel-recover` skill for what a real wedge looks like and how to clear it.
 
 ## Prerequisites
 
@@ -103,11 +113,25 @@ Env overrides: `REMOTE`, `REMOTE_DIR`, `CONFIG`. Fails fast if the build dir/rep
 
 ## Timing
 
-Runs take 2-5 min. Use a timeout ≥ 20 min (1200000 ms). NEVER cancel early.
+Runs take 2-5 min per board, but a stuck fleet runs to `HIL_POOL_TIMEOUT` (70 min).
+The Bash tool caps a foreground timeout at 10 min, so **run it in the background** and
+wait for the completion notification -- never a foreground timeout, which would kill
+the run before its own guard can write a report. NEVER cancel early.
 
 ## Reporting
 
 The user-facing answer to a HIL run IS the tool's summary table: paste the complete per-board
 table (and footer counts) verbatim — never truncate rows or reduce it to a prose digest; at most
-one line of commentary below it. On failure, retry with `-v`; if that's not enough, add temporary
+one line of commentary below it.
+
+**First check what sits above the table.** Three banners can appear there; match on a PREFIX,
+since each carries trailing detail and two are blockquotes:
+
+- `**HIL run abandoned: worker pool timed out after …s.**` — no results were collected this
+  attempt, so any table below is a PREVIOUS attempt's. Report the abandonment, never those
+  rows, and never `"pass": true`.
+- `> **The rig had a wedged usb_hub_wq worker when this run started.**` — the results are
+  unreliable whatever they say. Report it alongside them.
+- `> **Rig health could not be determined.**` — the probe was blocked (restricted `/proc`),
+  so a wedge could not be ruled out. Report it too; do not read it as a clean rig. On failure, retry with `-v`; if that's not enough, add temporary
 debug prints to `hil_test.py`.
