@@ -362,7 +362,12 @@ def main():
     p.add_argument('--keep-binding', action='store_true', help='leave usbtest dynamic id registered')
     p.add_argument('--testusb', default=None, help='path to testusb binary')
     p.add_argument('--timeout', type=int, default=120, help='per-case timeout in seconds')
+    p.add_argument('--budget', type=int, default=0,
+                   help='stop starting new cases after this many seconds (0 = no limit). '
+                        'Callers that impose their own outer timeout set this to reserve '
+                        'the remainder for the post-hang recovery path')
     args = p.parse_args()
+    t_start = time.monotonic()
     sys.stdout.reconfigure(line_buffering=True)  # per-case results visible when piped/logged
 
     testusb = args.testusb or shutil.which('testusb') or os.path.expanduser('~/testusb')
@@ -414,7 +419,25 @@ def main():
         bind_usbtest(dev)
         set_pattern(0)  # tier 1 firmware sources zeros; also required by perf cases 27/28
 
-        for num in cases:
+        for idx, num in enumerate(cases):
+            # Only a HUNG case aborts the battery; a case that times out but whose testusb
+            # does die to SIGKILL is an ordinary FAIL and the loop continues. Several of
+            # those in one battery each burn --timeout+5s, so without this the run can
+            # still be inside the case loop when the caller's outer timeout expires --
+            # SIGKILLed before it emits JSON, which is exactly the lost-report path the
+            # recovery budget exists to prevent. Checked before dispatch (never mid-case),
+            # so the worst overshoot is one more case.
+            if args.budget and time.monotonic() - t_start > args.budget:
+                # One entry per case NOT run, so passed+failed still totals the battery
+                # size. Recording a single entry and breaking would shrink the denominator
+                # instead (14/19 rather than 14/30), hiding from the report that most of
+                # the battery never executed and making a regression in the skipped range
+                # read as "not the problem".
+                for skipped in cases[idx:]:
+                    results.append({'num': skipped, 'status': 'BUDGET',
+                                    'detail': f'not run: battery budget {args.budget}s '
+                                              f'exhausted'})
+                break
             results.append(run_case(num, dev, testusb, args.quick, args.timeout))
             r = results[-1]
             if not args.json:
@@ -422,6 +445,21 @@ def main():
                 extra += f" {r['mbps']} MB/s" if 'mbps' in r else ''
                 print(f"test {num:2d} {r['name']:22s} {r['status']:6s}{extra}")
             if r['status'] == 'HUNG':
+                # The root-cycle is attempted FIRST, never gated on a hub-worker check.
+                # Our own stuck testusb holds this device's lock, so any port event drives
+                # a hub worker into usb_lock_device() on it -- uninterruptible, D in ~100%
+                # of samples, which a confirmation window only makes *more* confident. But
+                # cutting VBUS is exactly what completes the in-flight URB, returns the
+                # ioctl and frees that worker, so refusing to cycle on that signature would
+                # suppress the recovery in the very ordering it was written for.
+                #
+                # A worker still wedged AFTERWARDS is the unrecoverable case, and this does
+                # NOT check for it -- deliberately, see the note further down where the old
+                # verdict was removed. Labelling it here would not prevent anything either:
+                # usbtest.py only reports a per-board result, so the pool keeps flashing
+                # regardless, and the pool guard is what actually bounds that. hil_test.py's
+                # pre-flight check_rig_health() is where a genuinely wedged worker gets
+                # named, before the next run rather than during this one.
                 print(f'aborting battery: kernel-side hang, device wedged mid-transfer.\n'
                       f'auto-recovering: {USB_RECOVER.name} root-cycle {dev["sysname"]} '
                       f'(see .claude/skills/usb-kernel-recover)', file=sys.stderr)
@@ -479,6 +517,12 @@ def main():
                     if stuck:
                         print(f'{dev["sysname"]}: pid(s) {stuck} still in D state on '
                               f'{dev["node"]} — the device lock was never released', file=sys.stderr)
+                        # No hub-worker verdict here: this branch only runs while our own
+                        # testusb still holds the DUT's device lock, which is precisely what
+                        # drives a hub worker into usb_lock_device() and makes it read D. Any
+                        # verdict from here is confounded by construction, and the one it
+                        # used to print sent operators to power-cycle a hypervisor for a
+                        # single stuck testusb.
                     elif not complete:
                         print('cannot confirm recovery: /proc is only partly readable, so a '
                               'hidden D-state holder cannot be ruled out', file=sys.stderr)
@@ -515,19 +559,32 @@ def main():
         except SystemExit:
             pass
 
-    failed = [r for r in results if r['status'] != 'PASS']
+    # BUDGET, not NOTRUN: NOTRUN is already taken, for a case the KERNEL gated off
+    # (-EOPNOTSUPP, see run_case) -- a real result that must stay in `failed` and keep its
+    # case number. Reusing the name silently swallowed those into the budget bucket and
+    # blamed them on a timer that never fired. BUDGET keeps the denominator honest without
+    # lying about the numerator: these cases never executed, so naming them failures sends
+    # a maintainer bisecting a case that did not run.
+    notrun = [r for r in results if r['status'] == 'BUDGET']
+    failed = [r for r in results if r['status'] not in ('PASS', 'BUDGET')]
     ran = len(results)
     if args.json:
         print(json.dumps({'serial': dev['serial'], 'speed': dev['speed'], 'tier': tier,
-                          'passed': ran - len(failed), 'failed': len(failed),
+                          'passed': ran - len(failed) - len(notrun),
+                          'failed': len(failed), 'notrun': len(notrun),
                           'cases': results}, indent=2))
     else:
-        print(f"{ran - len(failed)}/{ran} passed")
+        print(f"{ran - len(failed) - len(notrun)}/{ran} passed"
+              + (f", {len(notrun)} not run" if notrun else ""))
         for r in failed:
             print(f"  FAILED test {r['num']}: {r.get('detail', '')}")
             if r.get('dmesg'):
                 print('    ' + r['dmesg'].replace('\n', '\n    '))
-    return len(failed)
+    # NOTRUN counts toward the exit status even though it is reported separately: a
+    # standalone `usbtest.py --budget N` whose cases were all skipped has NOT passed, and
+    # returning 0 there hands a false success to any script driving this directly.
+    # hil_test.py already treats the same state as a TestFail via the JSON.
+    return len(failed) + len(notrun)
 
 
 if __name__ == '__main__':
