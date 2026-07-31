@@ -52,12 +52,14 @@ from typing import TypedDict, NotRequired, cast
 
 import serial
 import subprocess
+import traceback
 import json
 import glob
 import multiprocessing
 from multiprocessing import TimeoutError as MpTimeoutError
 
 import hil_flash
+import hil_health
 import hil_lock
 from hil_examples import device_tests, dual_tests, host_test
 
@@ -196,7 +198,34 @@ class Board(TypedDict):
 class HilConfig(TypedDict):
     boards: list[Board]
 
-POOL_TIMEOUT = int(os.getenv('HIL_POOL_TIMEOUT', '4200'))  # usbtest batteries are serialized fleet-wide, lengthening the tail
+# 70 min. Restored after cutting it to 30 fired on 5 of the last 8 HIL job executions,
+# on both rigs, destroying every per-board result each time (map_async is all-or-nothing,
+# so a premature guard yields a banner and nothing else). The "9-17 min" reading that
+# justified the cut was wrong: hil_lock.py records 22.2/14.3/12.5/10.8 min at usbtest
+# width 1/2/3/4, and raising the per-battery budget to 380s made hung boards cost more
+# again. usbtest batteries are serialized fleet-wide, which lengthens the tail -- the
+# original rationale for this value, and it was right.
+POOL_TIMEOUT = int(os.getenv('HIL_POOL_TIMEOUT', '4200'))
+# Headroom added to a usbtest battery's own budget so the HUNG recovery path can finish.
+# Worst case from the code: 60s case timeout + 5s post-SIGKILL wait + 65s root-cycle + 5s
+# settle = 135s for ONE hang. A battery can also accumulate several killable 65s case
+# timeouts without hanging at all, so this is headroom rather than an exact bound; it is
+# only spent when cases actually time out.
+USBTEST_RECOVERY_BUDGET = int(os.getenv('HIL_USBTEST_RECOVERY_BUDGET', '240'))
+# How long usbtest.py may keep starting new cases (--budget). The outer run_cmd timeout is
+# this PLUS the recovery headroom above, never a separate literal: the two must move
+# together or lowering HIL_USBTEST_RECOVERY_BUDGET silently eats the reserve the recovery
+# path needs, which is the failure the budget was introduced to prevent.
+USBTEST_BATTERY_BUDGET = int(os.getenv('HIL_USBTEST_BATTERY_BUDGET', '200'))
+if USBTEST_BATTERY_BUDGET <= 0:
+    # usbtest.py reads --budget 0 as "no limit", but the outer run_cmd timeout below is
+    # DERIVED from this value: a 0 (or a negative, which is truthy and would mark every
+    # case BUDGET at once) removes the inner bound and shrinks the outer allowance to the
+    # recovery headroom alone -- leaving the battery strictly less bounded than before the
+    # budget existed. There is no useful "unlimited" here, so refuse it.
+    print(f'warning: HIL_USBTEST_BATTERY_BUDGET={USBTEST_BATTERY_BUDGET} is not usable '
+          f'(the outer timeout derives from it); using 200', flush=True)
+    USBTEST_BATTERY_BUDGET = 200
 SERIAL_READ_TIMEOUT = float(os.getenv('HIL_SERIAL_READ_TIMEOUT', '5'))
 SERIAL_WRITE_TIMEOUT = float(os.getenv('HIL_SERIAL_WRITE_TIMEOUT', '10'))
 
@@ -1328,9 +1357,21 @@ def test_device_usbtest(board):
     # unique example PIDs - the next example re-enumerates under a different PID and binds
     # its normal driver. usbtest_permit budgets USBTEST_PARALLEL batteries per controller.
     script = Path(__file__).resolve().parent / 'usbtest.py'
-    cmd = f'python3 "{script}" --serial "{uid}" --json --keep-binding --timeout 60'
+    # --budget makes the battery a real bound rather than an estimate. Repeated case
+    # timeouts (a FAIL, not a HUNG, so the battery keeps going) can otherwise spend the
+    # whole outer timeout inside the case loop, and the recovery below then has nothing
+    # left.
+    cmd = (f'python3 "{script}" --serial "{uid}" --json --keep-binding '
+           f'--timeout 60 --budget {USBTEST_BATTERY_BUDGET}')
+    # The battery is bounded at USBTEST_BATTERY_BUDGET + at most one more case that had
+    # already started, and a hang on that case then needs room for the recovery that
+    # follows: 60s case timeout + 5s post-SIGKILL wait, up to 65s for the root-cycle and 5s
+    # to settle. Without headroom run_cmd would SIGKILL usbtest.py mid-recovery, losing both
+    # the JSON results and the diagnosis, and leaving the D-state child behind.
+    # USBTEST_RECOVERY_BUDGET is that worst case plus margin; it is only ever consumed
+    # when a case actually hangs, so a healthy battery still returns in ~200s.
     with hil_lock.usbtest_permit(uid):
-        r = hil_flash.run_cmd(cmd, timeout=200)
+        r = hil_flash.run_cmd(cmd, timeout=USBTEST_BATTERY_BUDGET + USBTEST_RECOVERY_BUDGET)
     out = hil_flash.cmd_stdout_text(r.stdout)
     brace = out.find('{')
     try:
@@ -1340,12 +1381,22 @@ def test_device_usbtest(board):
         raise TestFail(f'usbtest did not run: {compact_output(out) or hil_flash.cmd_stdout_text(r.stderr)}',
                        metric=f'{REPORT_CELL["fail"]} 0/30')
 
-    total = passed + failed
-    if failed == 0 and total > 0:
+    # notrun counts toward the denominator but is NOT a failure: those cases never
+    # executed (the battery budget ran out), and listing them as failures sends a
+    # maintainer bisecting a case that never ran.
+    notrun = int(data.get('notrun', 0))
+    total = passed + failed + notrun
+    if failed == 0 and notrun == 0 and total > 0:
         return f'{REPORT_CELL["pass"]} {passed}/{total}'
-    bad = [c.get('num') for c in data.get('cases', []) if c.get('status') != 'PASS']
-    raise TestFail(f'usbtest {passed}/{total} (cases failed: {bad})',
-                   metric=f'{REPORT_CELL["fail"]} {passed}/{total}')
+    bad = [c.get('num') for c in data.get('cases', [])
+           if c.get('status') not in ('PASS', 'BUDGET')]
+    why = f'usbtest {passed}/{total}'
+    if bad:
+        why += f' (cases failed: {bad})'
+    if notrun:
+        why += (f'; {notrun} case(s) never ran -- the battery budget expired, so this '
+                f'says nothing about them')
+    raise TestFail(why, metric=f'{REPORT_CELL["fail"]} {passed}/{total}')
 
 
 # -------------------------------------------------------------
@@ -1713,7 +1764,8 @@ def render_matrix(rows_all: list) -> str:
     return summary + '\n\n' + '\n'.join([header, sep] + body)
 
 
-def accumulate_report(mret: list, report_dir: Path, fresh: bool, scope: str = '') -> str:
+def accumulate_report(mret: list, report_dir: Path, fresh: bool, scope: str = '',
+                      banner: str = '') -> str:
     """Merge this run's results into hil_report.json in report_dir, then (re)write
     the markdown matrix to hil_report.md. `fresh` (a first run, no --accumulate)
     starts a new report; otherwise a re-run accumulates so boards/tests that
@@ -1764,8 +1816,98 @@ def accumulate_report(mret: list, report_dir: Path, fresh: bool, scope: str = ''
         # a scoped run's small table is otherwise indistinguishable from a full one,
         # and it replaces the previous full table in the sticky PR comment
         md = f'_Scoped run: {scope}. Boards/tests not listed were not run._\n\n' + md
+    # LAST, so it is outermost: a rig-health caveat outranks the table it qualifies AND
+    # the scope note. Prepending it before the scope block put the scope line on top,
+    # which is exactly where hil/SKILL.md tells the agent to look for the caveat.
+    if banner:
+        md = banner + '\n' + md
     (report_dir / REPORT_MD).write_text(md + '\n', encoding='utf-8')
     return md
+
+
+def check_rig_health() -> str:
+    """Report a wedged or unreadable USB stack. Never aborts.
+
+    The rig is unattended, and every remedy for a genuinely wedged hub worker is manual --
+    unplug the offending device, power-cycle the host. Aborting on that would not fix the
+    rig; it would only discard the per-board results the run can still collect, and leave
+    CI red until a human noticed. The automatic containment that does work is the pool
+    guard and the job ceiling, which bound a stuck run and explain it.
+
+    So this surfaces the diagnosis loudly and gets out of the way. Returns a markdown
+    banner for the report, or '' when the rig is usable: the ::error:: annotation only
+    reaches the job log, while the report is what pr_comment.yml pastes into the PR and
+    what build.yml uploads as the artifact -- so the one reader who most needs the caveat
+    would otherwise see a plain green table and never know.
+
+    print(), not log_line(): log_line prefixes a timestamp when HIL_PROFILE=1, and GitHub
+    only parses a workflow command that STARTS the line. Profiling is exactly what an
+    operator turns on while chasing a wedge, so the annotation would vanish precisely
+    then. Verified: '1785493210.664 ::error::...' is rendered as ordinary log text."""
+    cause, detail, warn = hil_health.check()
+    if warn:
+        log_line(f'rig health note: {warn}')
+    if not cause:
+        return ''
+    if cause == 'unreadable':
+        print(f'::error::HIL rig health could not be determined: {detail}. This is a '
+              f'probe restriction, not a diagnosed fault -- do not power-cycle anything. '
+              f'Results below may be unreliable.', flush=True)
+        return (f'> **Rig health could not be determined.** {detail}. This is a probe '
+                f'restriction, not a diagnosed fault -- do not power-cycle anything. '
+                f'Results below may be unreliable.\n')
+    print(f'::error::HIL rig has a wedged usb_hub_wq worker: {detail}. Every later '
+          f'open() of a device behind that hub blocks uninterruptibly, so results below '
+          f'are unreliable. Find the offending device -- a Cannot-enable count in the '
+          f'thousands indicts the device, not the port -- and replace or unplug it; if '
+          f'the rig stays wedged only a host power cycle is known to clear it.', flush=True)
+    return (f'> **The rig had a wedged usb_hub_wq worker when this run started.** {detail}. '
+            f'Every later open() of a device behind that hub blocks uninterruptibly, so '
+            f'the results below are unreliable regardless of what they say. Find the '
+            f'offending device and replace or unplug it; if the rig stays wedged only a '
+            f'host power cycle is known to clear it.\n')
+
+
+def _abandon_exit(pool, mgr, abandoned: bool, err_count: int) -> None:
+    """Free the runner when the pool could not be shut down. Returns only if not abandoned.
+
+    Must run even while an exception is propagating. multiprocessing registers an atexit
+    handler that SIGTERMs its daemon workers (ignored in uninterruptible sleep) and then
+    join()s them with NO timeout, so an abandoned pool plus any raise between the pool's
+    finally and here hangs the interpreter until the job ceiling kills it -- exactly the
+    stranding this exists to prevent. Reproduced: rc=124 at 25s with SIGTERM-ignoring
+    workers standing in for D state."""
+    if not abandoned:
+        return
+    if sys.exc_info()[0] is not None:
+        # os._exit below discards the traceback, and this is often the only place the
+        # real failure would ever be printed.
+        traceback.print_exc()
+    # Word this on evidence, not on the assumption that every failed shutdown is a wedge.
+    # shutdown_pool also returns False when terminate() RAISES -- CPython can raise
+    # AssertionError there -- and telling an operator to power-cycle a hypervisor over a
+    # harness bug is worse than saying nothing. A live worker still here after terminate()
+    # is the observation that distinguishes the two.
+    # Count WORKERS only. _pool_procs appends the Manager, which is deliberately left
+    # running (os._exit skips its finalizer), so including it made the count always >= 1:
+    # the wedge branch fired every time and the harness-error branch below was
+    # unreachable, telling operators to power-cycle a hypervisor over a terminate() bug.
+    n = hil_health.kill_pool_children(pool)
+    hil_health.kill_pool_children(None, mgr)
+    if n:
+        print(f'HIL worker pool would not terminate ({n} worker(s) still live, '
+              f'uninterruptible); SIGKILLed them and abandoned the rest to free the '
+              f'runner. Boards held by any leaked worker stay locked until the host is '
+              f'power-cycled.', flush=True)
+    else:
+        print('HIL worker pool shutdown failed but left no live worker behind, so this is '
+              'a harness error rather than a wedged rig -- see the Pool.terminate() '
+              'warning above. Exiting early anyway to free the runner; no board should '
+              'stay locked.', flush=True)
+    sys.stdout.flush()
+    # Clamped: os._exit takes a status byte, so err_count == 256 would truncate to 0 and
+    # report a failing, abandoned run as green.
+    os._exit(min(err_count, 125) if err_count else 1)
 
 
 def main() -> None:
@@ -1833,6 +1975,10 @@ def main() -> None:
     config_boards = [e for e in config_boards if e['flasher']['name'] not in args.exclude_flasher
                      and (not args.flasher or e['flasher']['name'] in args.flasher)]
 
+    # Before the build: the probe needs nothing from it, and the annotation is more useful
+    # early than after a multi-board cmake build has been paid for.
+    health_banner = check_rig_health()
+
     build_err = 0
     if args.build:
         if hil_flash.build_dir != 'cmake-build':
@@ -1888,88 +2034,152 @@ def main() -> None:
                 [Semaphore(hil_lock.USBTEST_PARALLEL) for _ in range(hil_lock.CONTROLLER_SLOTS)],
                 [Semaphore(hil_lock.FLASH_PARALLEL) for _ in range(hil_lock.CONTROLLER_SLOTS)],
                 cmap, Lock(), hints_by_uid)
-    with Pool(processes=os.cpu_count() or 1, initializer=init_worker, initargs=initargs) as pool:
-        async_ret = pool.map_async(test_board, config_boards)
-        try:
-            mret = async_ret.get(timeout=POOL_TIMEOUT)
-        except MpTimeoutError:
-            pool.terminate()
-            pool.join()
-            raise RuntimeError(f'HIL worker pool timed out after {POOL_TIMEOUT}s')
-
-        err_count = build_err + sum(e[1] for e in mret)
-        # generate the re-run spec if anything failed: run ONLY the failed boards (-b),
-        # each restricted to its own failed tests (-bt); a board with failures but no
-        # test list (e.g. board-locked) re-runs entirely. --accumulate preserves the
-        # already-passed cells in the report.
-        parts = ['--accumulate']
-        for name, err, fts, _, _ in mret:
-            if err > 0:
-                parts.append(f'-b {name}')
-                if fts:
-                    parts.append(f'-bt {name}:{",".join(fts)}')
-        if len(parts) > 1:  # build-only failures have no boards to re-run
-            report_dir.mkdir(parents=True, exist_ok=True)
-            with failed_fname.open('w') as f:
-                f.write(' '.join(parts))
-        else:
-            failed_fname.unlink(missing_ok=True)
-
-    # refresh controller hints: pci resolved this run, plus board durations when the
-    # full test list ran (a -t/-bt filtered run would understate the board's real cost)
+    pool = Pool(processes=os.cpu_count() or 1, initializer=init_worker, initargs=initargs)
+    # Defined before the pool so _abandon_exit always has a value: a raise before line
+    # `err_count = build_err + ...` (KeyboardInterrupt in get(), say) would otherwise turn
+    # the containment path itself into a NameError.
+    err_count = build_err
+    # Fail CLOSED. This is only cleared by a shutdown_pool() that actually returned True;
+    # the assignment sits at the END of the inner finally, so anything raising before it
+    # (kill_worker_children, a BrokenPipeError from its own print) used to leave this
+    # False and silently disarm _abandon_exit -- the precise stranding this exists to stop.
+    pool_abandoned = True
     try:
-        if PROFILE:
-            # debug snapshot of the run's live uid->PCI / PCI->slot resolutions
-            report_dir.mkdir(parents=True, exist_ok=True)
-            with (report_dir / 'hil_profile_ctrl.json').open('w') as f:
-                json.dump(dict(cmap), f, indent=1, sort_keys=True)
-        uid_of = {b['name']: b['uid'] for b in config['boards']}
-        for name, _, _, _, dur in mret:
-            uid = uid_of.get(name)
-            if uid is None:
-                continue
-            h = dict(hints.get(uid) or {})
-            h['name'] = name  # informational: cache is keyed by uid
-            h['pci'] = cmap.get(f'uid:{uid}') or h.get('pci')
-            if dur > 0:  # test_board reports 0.0 for filtered (partial) runs
-                h['duration'] = round(dur, 1)
-            hints[uid] = h
-        # merge-on-write: another HIL job (e.g. the esp split) may have finished since
-        # our startup read - re-read and overlay only this run's boards so its entries
-        # survive, then replace atomically so a concurrent reader never sees a torn file
-        merged = {}
+        # OUTER: encloses the pool block too, not just the reporting below. An
+        # exception escaping async_ret.get() -- a worker exception or a Ctrl-C --
+        # runs the pool finally (which sets pool_abandoned) and then propagates
+        # straight out of main(); with _abandon_exit in a sibling try it was never
+        # reached, and the interpreter fell into multiprocessing's unbounded atexit
+        # join with a worker that cannot be reaped.
         try:
-            with CONTROLLER_CACHE.open() as f:
-                cur = json.load(f)
-            if isinstance(cur, dict):
-                merged = {k: v for k, v in cur.items() if isinstance(v, dict)}
-        except (OSError, ValueError):
-            pass
-        merged.update({uid_of[n]: hints[uid_of[n]] for n, *_ in mret if n in uid_of})
-        CONTROLLER_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = CONTROLLER_CACHE.with_suffix('.json.tmp')
-        with tmp.open('w') as f:
-            json.dump(merged, f, indent=1, sort_keys=True)
-        tmp.replace(CONTROLLER_CACHE)
-    except OSError as e:
-        print(f'warning: cannot persist controller hints to {CONTROLLER_CACHE}: {e}')
+            async_ret = pool.map_async(test_board, config_boards)
+            try:
+                mret = async_ret.get(timeout=POOL_TIMEOUT)
+            except MpTimeoutError:
+                # Write the report before anything that can block: the shutdown below may
+                # never return, and an empty report dir tells CI nothing about the failure.
+                hil_health.write_timeout_report(report_dir, config_boards, POOL_TIMEOUT,
+                                            REPORT_MD, prefix=health_banner)
+                # Before the shutdown, never after: terminate() reaps any worker that is merely
+                # waiting on a wedged flasher, which reparents that flasher to init and erases
+                # the ppid link -- and a terminate() that then succeeds would skip the cleanup
+                # below entirely, leaving an openocd holding the probe for the next job.
+                k = hil_health.kill_worker_children(pool, mgr)
+                if k:
+                    print(f'SIGKILLed {k} process(es) left running by the timed-out workers',
+                          flush=True)
+                if not hil_health.shutdown_pool(pool):
+                    # Abandoning it is the only way past a kernel-side unkillable child. Say so
+                    # here: os._exit discards the exception, so nothing else would name the
+                    # timeout, and the leaked workers keep their board flocks (hil_lock's
+                    # PROTECTED_REASONS refuses to clear a 'hil_test.py' record) until the host
+                    # is power-cycled.
+                    # Workers only, then the Manager separately: _pool_procs appends the
+                    # Manager, which is deliberately left running, so counting it made
+                    # n >= 1 always. Same fix as _abandon_exit, not back-ported until now.
+                    n = hil_health.kill_pool_children(pool)
+                    hil_health.kill_pool_children(None, mgr)
+                    print(f'HIL worker pool timed out after {POOL_TIMEOUT}s and will not '
+                          f'terminate (worker in uninterruptible sleep); SIGKILLed {n} worker(s) '
+                          f'and abandoning the rest to free the runner. Boards held by any leaked '
+                          f'worker stay locked until the host is power-cycled.', flush=True)
+                    os._exit(1)
+                raise RuntimeError(f'HIL worker pool timed out after {POOL_TIMEOUT}s')
 
-    # board x test result matrix -> hil_report.md (accumulates across re-runs) + stdout
-    # -b/-bt in play means a filtered run (PR selection or a re-run spec): say so in the
-    # report, which otherwise looks exactly like a full run that happened to be small
-    scoped = sorted(set(args.board) | set(board_test))
-    scope = f'{len(scoped)} board(s) — {", ".join(scoped)}' if scoped else ''
-    report = accumulate_report(mret, report_dir, fresh, scope)
-    print()
-    print(report)
-    print(f'\nReport written to {(report_dir / REPORT_MD).resolve()}')
+            err_count = build_err + sum(e[1] for e in mret)
+            # generate the re-run spec if anything failed: run ONLY the failed boards (-b),
+            # each restricted to its own failed tests (-bt); a board with failures but no
+            # test list (e.g. board-locked) re-runs entirely. --accumulate preserves the
+            # already-passed cells in the report.
+            parts = ['--accumulate']
+            for name, err, fts, _, _ in mret:
+                if err > 0:
+                    parts.append(f'-b {name}')
+                    if fts:
+                        parts.append(f'-bt {name}:{",".join(fts)}')
+            if len(parts) > 1:  # build-only failures have no boards to re-run
+                report_dir.mkdir(parents=True, exist_ok=True)
+                with failed_fname.open('w') as f:
+                    f.write(' '.join(parts))
+            else:
+                failed_fname.unlink(missing_ok=True)
+        finally:
+            # Not `with Pool(...)`: its __exit__ calls terminate() and joins the workers
+            # unbounded, hanging on any worker left in uninterruptible sleep. shutdown_pool
+            # still calls the same terminate() -- the difference is only that it is bounded by a
+            # grace period, so the pool is NOT cleanly closed/joined here when it returns False.
+            # Record the outcome but never exit here: the report below is the only record of a
+            # run that otherwise passed, and exiting in this finally would destroy it.
+            #
+            # Same ordering as the timeout path: anything the workers spawned has to be
+            # snapshotted and killed while its parent is still alive, because terminate()
+            # reparents it out of reach. map_async has returned by now, so on a healthy run
+            # this is one /proc walk that finds nothing; whatever it does find is a stray that
+            # must not outlive the job.
+            hil_health.kill_worker_children(pool, mgr)
+            pool_abandoned = not hil_health.shutdown_pool(pool)
 
-    duration = time.time() - duration
-    print()
-    print("-" * 30)
-    print(f'Total failed: {err_count} in {duration:.1f}s')
-    print("-" * 30)
-    sys.exit(err_count)
+        # refresh controller hints: pci resolved this run, plus board durations when the
+        # full test list ran (a -t/-bt filtered run would understate the board's real cost)
+        try:
+            if PROFILE:
+                # debug snapshot of the run's live uid->PCI / PCI->slot resolutions
+                report_dir.mkdir(parents=True, exist_ok=True)
+                with (report_dir / 'hil_profile_ctrl.json').open('w') as f:
+                    json.dump(dict(cmap), f, indent=1, sort_keys=True)
+            uid_of = {b['name']: b['uid'] for b in config['boards']}
+            for name, _, _, _, dur in mret:
+                uid = uid_of.get(name)
+                if uid is None:
+                    continue
+                h = dict(hints.get(uid) or {})
+                h['name'] = name  # informational: cache is keyed by uid
+                h['pci'] = cmap.get(f'uid:{uid}') or h.get('pci')
+                if dur > 0:  # test_board reports 0.0 for filtered (partial) runs
+                    h['duration'] = round(dur, 1)
+                hints[uid] = h
+            # merge-on-write: another HIL job (e.g. the esp split) may have finished since
+            # our startup read - re-read and overlay only this run's boards so its entries
+            # survive, then replace atomically so a concurrent reader never sees a torn file
+            merged = {}
+            try:
+                with CONTROLLER_CACHE.open() as f:
+                    cur = json.load(f)
+                if isinstance(cur, dict):
+                    merged = {k: v for k, v in cur.items() if isinstance(v, dict)}
+            except (OSError, ValueError):
+                pass
+            merged.update({uid_of[n]: hints[uid_of[n]] for n, *_ in mret if n in uid_of})
+            CONTROLLER_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = CONTROLLER_CACHE.with_suffix('.json.tmp')
+            with tmp.open('w') as f:
+                json.dump(merged, f, indent=1, sort_keys=True)
+            tmp.replace(CONTROLLER_CACHE)
+        except OSError as e:
+            print(f'warning: cannot persist controller hints to {CONTROLLER_CACHE}: {e}')
+
+        # board x test result matrix -> hil_report.md (accumulates across re-runs) + stdout
+        # -b/-bt in play means a filtered run (PR selection or a re-run spec): say so in the
+        # report, which otherwise looks exactly like a full run that happened to be small
+        scoped = sorted(set(args.board) | set(board_test))
+        scope = f'{len(scoped)} board(s) — {", ".join(scoped)}' if scoped else ''
+        report = accumulate_report(mret, report_dir, fresh, scope, health_banner)
+        print()
+        print(report)
+        print(f'\nReport written to {(report_dir / REPORT_MD).resolve()}')
+
+        duration = time.time() - duration
+        print()
+        print("-" * 30)
+        print(f'Total failed: {err_count} in {duration:.1f}s')
+        print("-" * 30)
+    finally:
+        # In the finally, not after: any raise in the block above (accumulate_report
+        # sits outside the OSError handler) would otherwise skip the abandon path and
+        # unwind into multiprocessing's unbounded atexit join, hanging the runner.
+        _abandon_exit(pool, mgr, pool_abandoned, err_count)
+    # Same clamp: exit status is a byte either way, so 256 failures would report green.
+    sys.exit(min(err_count, 125))
 
 
 if __name__ == '__main__':
