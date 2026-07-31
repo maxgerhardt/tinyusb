@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Unit tests for hil_select.py — pure logic, no hardware, no git. Run directly:
-#   python3 test/hil/test_hil_select.py
+#   python3 test/hil/test/test_hil_select.py
+#
+# Imports stay stdlib + hil_select/hil_examples/hil_flash ONLY: the pre-commit hil-test
+# hook runs this suite, on GitHub's bare runner in the pre-commit workflow as well as
+# locally, and that runner has no pyserial/pymtp. hil_flash is admissible because it is
+# itself stdlib-only (glob/json/os/signal/subprocess/pathlib) and the roster-dispatch
+# tests need its flash_* table; never import hil_test or hil_lock, which pull pyserial
+# and pymtp. Re-check hil_flash's imports before relying on that.
 import glob
 import json
 import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# the modules under test live in the parent dir (test/hil), not here
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import hil_flash
 import hil_select
 from hil_examples import device_tests, dual_tests, host_test
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
 
 
 def real_rosters():
@@ -42,9 +51,14 @@ def roster_flashers():
 
 def on_roster(tc, *names):
     """The subset of `names` currently in the live rig rosters, skipping the test
-    when none are. Parking/unparking a board is routine rig maintenance and must not
-    fail this suite: CI runs it right before the selector and treats a failure as
-    'selector unusable', dropping PR scoping and annotating the run."""
+    when none are, because parking/unparking a board is routine rig maintenance.
+
+    That skip now matters MORE than it used to, not less: this suite is a blocking
+    pre-commit hook, so an assertion that depends on a specific board being present goes
+    red on every PR -- including src/-only ones that never touched the rig -- until
+    someone fixes the roster. There is no longer a fail-open path (build.yml used to run
+    this before the selector and treat a failure as 'selector unusable'; that step is
+    gone), so keep roster-dependent assertions behind on_roster."""
     have = {b['name'] for _, boards in real_rosters() for b in boards}
     got = [n for n in names if n in have]
     if not got:

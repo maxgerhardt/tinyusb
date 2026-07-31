@@ -72,10 +72,18 @@ jobs:
           # so a missing origin/<base>, a shallow-clone hiccup or a selector traceback
           # must fall back to the FULL matrix (no --select, run=true, no args) instead
           # of failing the job. Same fail-open shape as pr_comment.yml's `|| true`.
+          #
+          # The selector's unit tests are NOT run here. Note what fail-open does and does
+          # not buy: a selector that crashes or emits garbage falls back to the full matrix,
+          # but one that returns valid JSON naming too few boards exits 0 and is trusted, so
+          # gating on the tests here would not have caught that class either. The real guard
+          # is the pre-commit workflow's hil-test hook. Note what that does NOT do: it is
+          # a separate workflow, so no HIL job can `needs:` it, and master has no required
+          # status checks -- so it runs concurrently and advisory, and the rig is already
+          # dispatched off whatever selection this step produced. It catches a broken
+          # selector on the PR, not before this job trusts it.
           SELECT_JSON=''
-          if ! python3 test/hil/test_hil_select.py; then
-            echo "::error::hil_select unit tests failed - falling back to the full HIL matrix"
-          elif ! SELECT_JSON=$(python3 test/hil/hil_select.py --base "origin/$BASE_REF" test/hil/tinyusb.json test/hil/hfp.json); then
+          if ! SELECT_JSON=$(python3 test/hil/hil_select.py --base "origin/$BASE_REF" test/hil/tinyusb.json test/hil/hfp.json); then
             echo "::warning::hil_select failed - falling back to the full HIL matrix"
             SELECT_JSON=''
           fi
@@ -379,6 +387,10 @@ jobs:
   hil-tinyusb:
     needs: [ hil-build, set-matrix ]
     name: hil-tinyusb (${{ matrix.display }})
+    # Above HIL_POOL_TIMEOUT (4200s) so hil_test.py's own guard fires first and still gets
+    # to write its report; only a job wedged past that hits this ceiling. Both legs run the
+    # same script with the same guard, so one value covers them.
+    timeout-minutes: 85
     strategy:
       fail-fast: false
       matrix:
@@ -395,6 +407,11 @@ jobs:
             test_args: ''
     runs-on: ${{ matrix.runner }}
     env:
+      # Pinned next to timeout-minutes above, not left to hil_test.py's default: the
+      # ceiling must exceed the guard, and an env override applied anywhere else (the
+      # runner service, a shell) silently re-creates the inversion this branch removes --
+      # GitHub cancelling before write_timeout_report can run.
+      HIL_POOL_TIMEOUT: 4200
       HIL_JSON: ${{ matrix.hil_json }}
     steps:
       - name: Set HIL report dir (per run+job; persists across run attempts)
@@ -482,7 +499,12 @@ jobs:
     needs: [ hil-build-esp, set-matrix ]
     name: hil-tinyusb (tinyusb-esp.json)
     runs-on: [ self-hosted, X64, hathach, hardware-in-the-loop ]
+    # above HIL_POOL_TIMEOUT (4200s) so hil_test.py's own guard still writes a report;
+    # only a job wedged past that (unkillable D-state worker) hits this ceiling, which
+    # must exist because the runner has one job slot and holds every queued job hostage
+    timeout-minutes: 85
     env:
+      HIL_POOL_TIMEOUT: 4200        # see hil-tinyusb: pinned against timeout-minutes
       HIL_JSON: test/hil/tinyusb.json
       TEST_ARGS: '--flasher esptool'
     steps:
@@ -564,8 +586,16 @@ jobs:
       github.repository_owner == 'hathach' &&
       !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true)
     runs-on: [ self-hosted, Linux, X64, hifiphile ]
-    timeout-minutes: 30
+    # Unlike the hil-tinyusb jobs, this one BUILDS four boards with IAR in the same job
+    # ("up to 30 minutes", see the comment above the selection step) before running
+    # hil_test.py. The ceiling therefore has to cover build + HIL_POOL_TIMEOUT (4200s =
+    # 70 min) + overhead, or GitHub cancels before the guard can write its report -- the
+    # inversion this branch exists to remove. 30 (IAR build) + 70 (guard) = 100 already,
+    # and this job also does a full-history checkout, get_deps for four boards and a
+    # report upload.
+    timeout-minutes: 115
     env:
+      HIL_POOL_TIMEOUT: 4200        # see hil-tinyusb: pinned against timeout-minutes
       IAR_LMS_BEARER_TOKEN: ${{ secrets.IAR_LMS_BEARER_TOKEN }}
       PYTHONUNBUFFERED: '1'
     steps:

@@ -53,6 +53,7 @@ REMOTE
 echo "==> Copying test scripts"
 scp -q "$ROOT_DIR/test/hil/hil_test.py" \
        "$ROOT_DIR/test/hil/hil_flash.py" \
+       "$ROOT_DIR/test/hil/hil_health.py" \
        "$ROOT_DIR/test/hil/hil_lock.py" \
        "$ROOT_DIR/test/hil/usbtest.py" \
        "$ROOT_DIR/test/hil/hil_examples.py" \

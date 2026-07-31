@@ -48,6 +48,20 @@ repos:
     types_or: [c, header]
     language: system
 
+  # hw/bsp, src and examples are in scope because test_hil_select reads all three:
+  # hw/bsp/<family>/boards/<board>/board.cmake; src/portable/*/dcd_*.c plus the src/class
+  # include graph; and examples/<test>/src/tusb_config.h for every example in the role
+  # pool. Renaming a board, a port directory or an example breaks the suite without
+  # touching test/hil, and catching that here beats waiting for pre-commit CI.
+  # No types_or: the rig rosters (*.json) are inputs too. discover, not a hardcoded chain:
+  # `a && b` hides b's result whenever a fails, and a new suite is picked up for free.
+  - id: hil-test
+    name: hil-test
+    files: ^(test/hil/|hw/bsp/|src/|examples/)
+    entry: python3 -m unittest discover -s test/hil/test
+    pass_filenames: false
+    language: system
+
 #  - id: build-fuzzer
 #    name: build-fuzzer
 #    files: ^(src/|test/fuzz/)
