@@ -99,13 +99,75 @@
   #define USBHD_IRQn OTG_FS_IRQn
 #elif CFG_TUSB_MCU == OPT_MCU_CH32H417
   #include <ch32h417.h>
-  // The H417 SDK declares this same register block as USBFSD_TypeDef: identical
-  // fields in identical order, including the UEPx_y_MOD grouping and the
-  // contiguous UEPn_DMA array. Alias it rather than redeclaring, so the two
-  // cannot drift apart when the SDK is updated.
-  #define USBOTG_FS_TypeDef USBFSD_TypeDef
-  #define USBOTG_FS         USBFSD
-  #define USBHD_IRQn        USBFS_IRQn
+
+  // Declared here rather than aliasing the SDK's USBFSD_TypeDef, because that
+  // struct is not layout-compatible with this driver's endpoint indexing:
+  //
+  //   EP_TX_LEN(ep) is ((&USBOTG_FS->UEP0_TX_LEN)[2 * ep]), which relies on
+  //   UEPn_TX_LEN being uint16_t so the stride works out to 4 bytes per
+  //   endpoint. The H417 SDK declares it uint8_t, giving a 2-byte stride, so
+  //   writes for EP2 land on EP1's registers and the endpoint never arms.
+  //
+  //   The SDK struct also omits UEP3's RESERVED byte, which shifts every
+  //   endpoint above 3 by one.
+  //
+  // The hardware layout is the usual WCH one; only the SDK's C declaration of
+  // it is awkward. This mirrors what the CH32V103 branch above does.
+  typedef struct {
+    __IO uint8_t  BASE_CTRL;
+    __IO uint8_t  UDEV_CTRL;
+    __IO uint8_t  INT_EN;
+    __IO uint8_t  DEV_ADDR;
+    __IO uint8_t  RESERVED0;
+    __IO uint8_t  MIS_ST;
+    __IO uint8_t  INT_FG;
+    __IO uint8_t  INT_ST;
+    __IO uint16_t RX_LEN;
+    __IO uint16_t RESERVED1;
+    __IO uint8_t  UEP4_1_MOD;
+    __IO uint8_t  UEP2_3_MOD;
+    __IO uint8_t  UEP5_6_MOD;
+    __IO uint8_t  UEP7_MOD;
+    __IO uint32_t UEP0_DMA;
+    __IO uint32_t UEP1_DMA;
+    __IO uint32_t UEP2_DMA;
+    __IO uint32_t UEP3_DMA;
+    __IO uint32_t UEP4_DMA;
+    __IO uint32_t UEP5_DMA;
+    __IO uint32_t UEP6_DMA;
+    __IO uint32_t UEP7_DMA;
+    __IO uint16_t UEP0_TX_LEN;
+    __IO uint8_t  UEP0_TX_CTRL;
+    __IO uint8_t  UEP0_RX_CTRL;
+    __IO uint16_t UEP1_TX_LEN;
+    __IO uint8_t  UEP1_TX_CTRL;
+    __IO uint8_t  UEP1_RX_CTRL;
+    __IO uint16_t UEP2_TX_LEN;
+    __IO uint8_t  UEP2_TX_CTRL;
+    __IO uint8_t  UEP2_RX_CTRL;
+    __IO uint16_t UEP3_TX_LEN;
+    __IO uint8_t  UEP3_TX_CTRL;
+    __IO uint8_t  UEP3_RX_CTRL;
+    __IO uint16_t UEP4_TX_LEN;
+    __IO uint8_t  UEP4_TX_CTRL;
+    __IO uint8_t  UEP4_RX_CTRL;
+    __IO uint16_t UEP5_TX_LEN;
+    __IO uint8_t  UEP5_TX_CTRL;
+    __IO uint8_t  UEP5_RX_CTRL;
+    __IO uint16_t UEP6_TX_LEN;
+    __IO uint8_t  UEP6_TX_CTRL;
+    __IO uint8_t  UEP6_RX_CTRL;
+    __IO uint16_t UEP7_TX_LEN;
+    __IO uint8_t  UEP7_TX_CTRL;
+    __IO uint8_t  UEP7_RX_CTRL;
+  } USBOTG_FS_TypeDef;
+
+  #define USBOTG_FS  ((USBOTG_FS_TypeDef *) USBFS_BASE)
+  #define USBHD_IRQn USBFS_IRQn
+
+  TU_VERIFY_STATIC(offsetof(USBOTG_FS_TypeDef, UEP0_DMA)    == 0x10, "H417 UEP0_DMA @0x10");
+  TU_VERIFY_STATIC(offsetof(USBOTG_FS_TypeDef, UEP0_TX_LEN) == 0x30, "H417 UEP0_TX_LEN @0x30");
+  TU_VERIFY_STATIC(offsetof(USBOTG_FS_TypeDef, UEP2_TX_LEN) == 0x38, "H417 endpoint stride 4");
 #endif
 
 #ifdef __GNUC__
