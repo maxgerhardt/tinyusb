@@ -97,6 +97,15 @@
 #elif CFG_TUSB_MCU == OPT_MCU_CH32V307
   #include <ch32v30x.h>
   #define USBHD_IRQn OTG_FS_IRQn
+#elif CFG_TUSB_MCU == OPT_MCU_CH32H417
+  #include <ch32h417.h>
+  // The H417 SDK declares this same register block as USBFSD_TypeDef: identical
+  // fields in identical order, including the UEPx_y_MOD grouping and the
+  // contiguous UEPn_DMA array. Alias it rather than redeclaring, so the two
+  // cannot drift apart when the SDK is updated.
+  #define USBOTG_FS_TypeDef USBFSD_TypeDef
+  #define USBOTG_FS         USBFSD
+  #define USBHD_IRQn        USBFS_IRQn
 #endif
 
 #ifdef __GNUC__
