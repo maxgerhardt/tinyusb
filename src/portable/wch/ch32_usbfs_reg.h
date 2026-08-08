@@ -39,10 +39,42 @@
   #include <ch32f20x.h>
 #elif CFG_TUSB_MCU == OPT_MCU_CH32V103
   #include <ch32v10x.h>
-  // Newer-IP layout (separate UEPn_TX_CTRL/UEPn_RX_CTRL). The older IP (CH32V103) has a single
-  // combined control register at the UEPn_TX_CTRL offset, with UEPn_RX_CTRL reserved; the union
-  // exposes that same byte as UEPn_CTRL. Offsets are byte offsets from the peripheral base.
-  // TODO unify into a single struct shared by all WCH USBFS parts.
+  // No USBOTG_FS_TypeDef in the vendor header; declare the uniform layout below.
+  #define CH32_USBFS_DECLARE_REGS 1
+  #define CH32_USBFS_REG_BASE     0x40023400
+
+  // CH32V103 has the older USBFS IP: a single combined control register per endpoint
+  // (UEPn_CTRL) instead of separate TX_CTRL/RX_CTRL bytes. The struct's UEPn_TX_CTRL field
+  // aliases that combined register (same address); UEPn_RX_CTRL maps to unused padding.
+  #define CH32_USBFS_EP_CTRL_COMBINED 1
+#elif CFG_TUSB_MCU == OPT_MCU_CH32V20X
+  #include <ch32v20x.h>
+#elif CFG_TUSB_MCU == OPT_MCU_CH32V307
+  #include <ch32v30x.h>
+  #define USBHD_IRQn OTG_FS_IRQn
+#elif CFG_TUSB_MCU == OPT_MCU_CH32H417
+  #include <ch32h417.h>
+  // The vendor header does have a USBFSD_TypeDef, but it is not layout-compatible with this
+  // driver's endpoint indexing: it declares UEPn_TX_LEN as uint8_t, halving the 4-byte stride
+  // EP_TX_LEN() relies on, so EP2's length write lands on EP1 and the endpoint never arms. It
+  // also omits UEP3's reserved pad byte, shifting every endpoint above 3. EP0 happens to be
+  // unaffected, so the device still enumerates while every bulk endpoint stays dead. The
+  // hardware is the ordinary uniform WCH layout; only the vendor's C declaration is wrong, so
+  // declare it here as CH32V103 does.
+  #define CH32_USBFS_DECLARE_REGS 1
+  #define CH32_USBFS_REG_BASE     USBFS_BASE
+  #define USBHD_IRQn              USBFS_IRQn
+#elif CFG_TUSB_MCU == OPT_MCU_CH583
+  #include "CH58x_common.h"
+  #define CH32_USBFS_DECLARE_CH58X_REGS 1
+#endif
+
+// Uniform WCH USBFS register map, shared by every part whose vendor header does not supply a
+// usable struct. Separate UEPn_TX_CTRL/UEPn_RX_CTRL is the newer IP; the older IP (CH32V103,
+// CH58x) has a single combined control register at the UEPn_TX_CTRL offset with UEPn_RX_CTRL
+// reserved, and the union exposes that same byte as UEPn_CTRL. Offsets are byte offsets from
+// the peripheral base.
+#ifdef CH32_USBFS_DECLARE_REGS
   typedef struct
   {
     __IO uint8_t  BASE_CTRL;        // 0x00
@@ -53,7 +85,12 @@
     __IO uint8_t  MIS_ST;           // 0x05
     __IO uint8_t  INT_FG;           // 0x06
     __IO uint8_t  INT_ST;           // 0x07
-    __IO uint32_t RX_LEN;           // 0x08
+    // 16-bit, not 32-bit: the vendor headers declare it that way (CH32H417 as uint16_t, the
+    // real register is narrower still), and the driver truncates to uint16_t at the use site
+    // anyway. Reading it as a word would widen the bus access across the reserved half for no
+    // gain.
+    __IO uint16_t RX_LEN;           // 0x08
+    __IO uint16_t Reserve_RX_LEN;   // 0x0A
     __IO uint8_t  UEP4_1_MOD;       // 0x0C
     __IO uint8_t  UEP2_3_MOD;       // 0x0D
     __IO uint8_t  UEP5_6_MOD;       // 0x0E
@@ -119,19 +156,17 @@
     __IO uint32_t OTG_SR;           // 0x58
   } USBOTG_FS_TypeDef;
 
-  #define USBOTG_FS ((USBOTG_FS_TypeDef *) 0x40023400)
+  #define USBOTG_FS ((USBOTG_FS_TypeDef *) CH32_USBFS_REG_BASE)
 
-  // CH32V103 has the older USBFS IP: a single combined control register per endpoint
-  // (UEPn_CTRL) instead of separate TX_CTRL/RX_CTRL bytes. The struct's UEPn_TX_CTRL field
-  // aliases that combined register (same address); UEPn_RX_CTRL maps to unused padding.
-  #define CH32_USBFS_EP_CTRL_COMBINED 1
-#elif CFG_TUSB_MCU == OPT_MCU_CH32V20X
-  #include <ch32v20x.h>
-#elif CFG_TUSB_MCU == OPT_MCU_CH32V307
-  #include <ch32v30x.h>
-  #define USBHD_IRQn OTG_FS_IRQn
-#elif CFG_TUSB_MCU == OPT_MCU_CH583
-  #include "CH58x_common.h"
+  // The 4-byte-per-endpoint stride is what EP_TX_LEN()/EP_TX_CTRL()/EP_RX_CTRL() index by; if a
+  // field width or a reserved pad ever drifts, the endpoint registers silently alias each other
+  // rather than failing to compile. Pin the block offsets to their datasheet addresses.
+  TU_VERIFY_STATIC(offsetof(USBOTG_FS_TypeDef, UEP0_DMA)    == 0x10, "WCH USBFS UEP0_DMA @0x10");
+  TU_VERIFY_STATIC(offsetof(USBOTG_FS_TypeDef, UEP0_TX_LEN) == 0x30, "WCH USBFS UEP0_TX_LEN @0x30");
+  TU_VERIFY_STATIC(offsetof(USBOTG_FS_TypeDef, UEP2_TX_LEN) == 0x38, "WCH USBFS endpoint stride 4");
+#endif
+
+#ifdef CH32_USBFS_DECLARE_CH58X_REGS
   // CH582/583 USBFS device controller: same combined per-endpoint control register as
   // CH32V103 (IN response bits[1:0], OUT response bits[3:2]) but a different register map -
   // the EP control/length block sits lower (EP0_CTRL @ +0x22), EP5-7 are split out, EP4
@@ -186,7 +221,7 @@
   #define CH32_USBFS_EP_CTRL_COMBINED 1
   // CH58x's hardware AUTO_TOG does not stay in sync (notably across clear-stall and multi-packet
   // bulk transfers), causing data-toggle mismatch and bus resets. Drive the toggle manually in
-  // the ISR instead. CH32V103/V20x/V307 keep AUTO_TOG (this macro is undefined for them).
+  // the ISR instead. CH32V103/V20x/V307/H417 keep AUTO_TOG (this macro is undefined for them).
   #define CH32_USBFS_EP_MANUAL_TOG    1
   // CH58x EP4 has no DMA register of its own: it overlays EP0's DMA region as
   // EP0[0:63] + EP4_OUT[64:127] + EP4_IN[128:191], so EP0 needs a 192-byte buffer.

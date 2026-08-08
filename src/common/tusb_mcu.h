@@ -676,6 +676,20 @@
 
   #define TUP_DCD_ENDPOINT_MAX 8
 
+#elif TU_CHECK_MCU(OPT_MCU_CH32H417)
+  // H417 has USBFS, USBHS and USBSS. Only USBFS is supported here. It uses the newer USBFS IP
+  // with the same uniform register map as CH32V20x/V307, so the shared driver drives it as-is.
+  // USBFS is on PA11/PA12, which - unlike USBHS - does not overlap the SWD pins (PB8/PB9), so
+  // USB and debugging can be used at the same time.
+  #define TUP_USBIP_WCH_USBFS
+
+  #ifndef CFG_TUD_WCH_USBIP_USBFS
+    #define CFG_TUD_WCH_USBIP_USBFS 1
+  #endif
+
+  #define TUP_RHPORT_HIGHSPEED 0
+  #define TUP_DCD_ENDPOINT_MAX 8
+
 //--------------------------------------------------------------------+
 // Analog Devices
 //--------------------------------------------------------------------+
